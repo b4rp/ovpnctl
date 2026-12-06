@@ -1,0 +1,35 @@
+#!/usr/bin/bash
+# Doble de openvpn --daemon. FAKE_MODE=ok|authfail|hang|die|pusherr|exit|witherr
+printf '%s\n' "$@" > "${FAKE_ARGS_FILE:-/dev/null}"
+pidfile=/dev/null log=/dev/null
+while (($#)); do
+  case $1 in
+    --writepid) pidfile=$2; shift ;;
+    --log) log=$2; shift ;;
+    --config|--cd) shift ;;
+    --daemon) [[ -n ${2:-} && ${2:-} != --* ]] && shift ;;
+  esac
+  shift
+done
+mode=${FAKE_MODE:-ok}
+if [[ $mode == die ]]; then echo "Options error: fake" >> "$log"; exit 1; fi
+(
+  trap '[[ -n ${FAKE_TUN_FILE:-} ]] && rm -f "$FAKE_TUN_FILE"; exit 0' TERM
+  echo "$BASHPID" > "$pidfile"
+  case $mode in
+    ok) echo "TUN/TAP device tun0 opened" >> "$log"
+        echo "Initialization Sequence Completed" >> "$log"
+        [[ -n ${FAKE_TUN_FILE:-} ]] && touch "$FAKE_TUN_FILE" ;;
+    authfail) echo "AUTH: Received control message: AUTH_FAILED" >> "$log" ;;
+    pusherr) echo "Options error: Unrecognized option or missing or extra parameter(s) in [PUSH-OPTIONS]:1: block-outside-dns (2.7.8)" >> "$log"
+             echo "TUN/TAP device tun0 opened" >> "$log"
+             echo "Initialization Sequence Completed" >> "$log"
+             [[ -n ${FAKE_TUN_FILE:-} ]] && touch "$FAKE_TUN_FILE" ;;
+    witherr) echo "TUN/TAP device tun0 opened" >> "$log"
+             echo "Initialization Sequence Completed With Errors ( see http://openvpn.net/faq.html#dhcpclientserv )" >> "$log"
+             [[ -n ${FAKE_TUN_FILE:-} ]] && touch "$FAKE_TUN_FILE" ;;
+    exit) sleep 0.3; rm -f "$pidfile"; exit 0 ;;   # como openvpn real: borra su pidfile al salir
+  esac
+  while :; do sleep 0.2 & wait $!; done
+) </dev/null >/dev/null 2>&1 &
+exit 0

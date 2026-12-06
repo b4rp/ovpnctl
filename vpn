@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# vpn — conecta a un .ovpn de la carpeta actual (o de ~/VPNs) en segundo plano.
+# Ver `vpn help`. Todo lo externo se puede cambiar con variables VPN_* (lo usan los tests).
+set -o nounset -o pipefail
+
+: "${VPN_SUDO=$( ((EUID == 0)) || echo sudo)}"   # vacío = ejecutar sin sudo
+: "${VPN_OPENVPN:=openvpn}"
+: "${VPN_ROOT:=$HOME/VPNs}"
+: "${VPN_STATE_DIR:=${XDG_RUNTIME_DIR:-/tmp}/vpn}"
+: "${VPN_CACHE_DIR:=${XDG_CACHE_HOME:-$HOME/.cache}/vpn}"
+: "${VPN_PLATFORM_FILE:=$HOME/.cache/vpn_platform}"
+: "${VPN_IPINFO_PIDFILE:=${XDG_RUNTIME_DIR:-/tmp}/ipinfo-vpn.pid}"
+: "${VPN_TIMEOUT:=20}"
+# openvpn de contenedores o servicios del sistema: no son "tuyos", no se tocan.
+: "${VPN_CGROUP_SKIP:=docker|containerd|libpod|lxc|kubepods|machine\.slice|system\.slice}"
+
+PROC_NAME=$(basename -- "$VPN_OPENVPN"); PROC_NAME=${PROC_NAME:0:15}   # como en /proc/PID/comm
+PIDFILE=$VPN_STATE_DIR/openvpn.pid
+LOGFILE=$VPN_STATE_DIR/openvpn.log
+
+die() { echo "vpn: $*" >&2; exit 1; }
+
+run_root() { if [[ -n $VPN_SUDO ]]; then $VPN_SUDO "$@"; else "$@"; fi; }
+
+# Interfaz que abrió nuestro openvpn, según su log ("TUN/TAP device tun0 opened" / "DCO device …").
+tun_dev() {
+  [[ -s $LOGFILE ]] || return 0
+  grep -oE '(TUN/TAP|DCO) device [^ ]+ opened' "$LOGFILE" | tail -n 1 | awk '{print $3}'
+}
+
+# tun_ip [interfaz] — IPv4 de esa interfaz; sin argumento, la de la primera tun/tap (como IpInfo).
+tun_ip() {
+  if [[ -n ${1:-} ]]; then
+    ip -4 -o addr show dev "$1" 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}'
+  else
+    ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^(tun|tap)/ {split($4,a,"/"); print a[1]; exit}'
+  fi
+}
+
+# Avisa a IpInfo (polybar) para que se refresque ya. Solo si ese PID sigue siendo IpInfo:
+# un USR1 a otro proceso lo mataría.
+notify_ipinfo() {
+  local pid
+  [[ -s $VPN_IPINFO_PIDFILE ]] || return 0
+  pid=$(<"$VPN_IPINFO_PIDFILE")
+  if [[ $pid =~ ^[0-9]+$ ]] && { tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null | grep -q IpInfo; then
+    kill -USR1 "$pid" 2>/dev/null
+  fi
+  return 0
+}
+
+# PID de nuestro openvpn, solo si sigue vivo y de verdad es openvpn; si no, limpia el pidfile.
+vpn_pid() {
+  local pid
+  [[ -s $PIDFILE ]] || return 0
+  pid=$(<"$PIDFILE")
+  if [[ $pid =~ ^[0-9]+$ && $(cat "/proc/$pid/comm" 2>/dev/null) == "$PROC_NAME" ]]; then
+    echo "$pid"
+  else
+    rm -f "$PIDFILE"
+  fi
+}
+
+# Otros openvpn corriendo (p. ej. lanzados a mano con sudo openvpn), sin contar contenedores ni servicios.
+foreign_pids() {
+  local own pid
+  own=$(vpn_pid)
+  for pid in $(pgrep -x "$PROC_NAME"); do
+    [[ $pid == "$own" ]] && continue
+    grep -qE "$VPN_CGROUP_SKIP" "/proc/$pid/cgroup" 2>/dev/null && continue
+    echo "$pid"
+  done
+}
+
+# Imprime los PIDs de la lista que siguen vivos.
+alive_pids() { local pid; for pid; do [[ -d /proc/$pid ]] && echo "$pid"; done; }
+
+# stop_vpn [quiet] — corta nuestro openvpn y cualquier otro.
+# Devuelve 1 (y no toca el estado) si alguno sigue vivo, p. ej. porque sudo falló.
+stop_vpn() {
+  local quiet=${1:-} name="" i left
+  local -a pids
+  mapfile -t pids < <({ vpn_pid; foreign_pids; } | grep .)
+  [[ -s $VPN_STATE_DIR/profile ]] && name=$(basename -- "$(<"$VPN_STATE_DIR/profile")")
+  if ((${#pids[@]})); then
+    # Contraseña una sola vez y con sus errores visibles, antes de intentar matar nada.
+    if [[ -n $VPN_SUDO ]] && ! $VPN_SUDO -v; then
+      echo "vpn: sudo falló; no corté nada" >&2
+      return 1
+    fi
+    run_root kill -TERM "${pids[@]}" 2>/dev/null
+    for ((i = 0; i < 50; i++)); do
+      [[ -z $(alive_pids "${pids[@]}") ]] && break
+      sleep 0.1
+    done
+    if [[ -n $(alive_pids "${pids[@]}") ]]; then
+      run_root kill -KILL "${pids[@]}" 2>/dev/null
+      sleep 0.3
+    fi
+    left=$(alive_pids "${pids[@]}" | paste -sd ' ')
+    if [[ -n $left ]]; then
+      echo "vpn: No pude cortar openvpn (PID $left). ¿Falló sudo?" >&2
+      return 1
+    fi
+    notify_ipinfo
+  fi
+  rm -f "$PIDFILE" "$VPN_STATE_DIR/profile" "$VPN_STATE_DIR/started"
+  [[ -n $quiet ]] && return 0
+  if ((${#pids[@]})); then echo "Desconectado${name:+ ($name)}"; else echo "No había VPN activa"; fi
+  return 0
+}
+
+connect_fail() {
+  stop_vpn quiet
+  {
+    echo "vpn: $1"
+    if [[ -s $LOGFILE ]]; then echo "--- últimas líneas de $LOGFILE:"; tail -n 15 "$LOGFILE"; fi
+  } >&2
+  exit 1
+}
+
+# connect PERFIL — lanza openvpn en segundo plano y espera a que el túnel tenga IP.
+connect() {
+  local profile=$1 raw ip="" i rc pid=""
+  mkdir -p "$VPN_STATE_DIR" "$VPN_CACHE_DIR" && chmod 700 "$VPN_STATE_DIR" || die "No pude crear $VPN_STATE_DIR"
+  # Un solo `vpn` conectando a la vez (si no, dos llamadas seguidas dejarían dos túneles).
+  exec 9>"$VPN_STATE_DIR/lock"
+  flock -n 9 || die "Otro vpn está conectando ahora mismo; espera o usa: vpn off"
+  if [[ -n $VPN_SUDO ]]; then $VPN_SUDO -v || die "sudo falló"; fi
+  if [[ -n $(vpn_pid) || -n $(foreign_pids) ]]; then
+    echo "Cortando VPN anterior…"
+    stop_vpn quiet || die "No conecto para no dejar dos túneles abiertos"
+  fi
+  : > "$LOGFILE"; : > "$PIDFILE"     # creados por el usuario: siguen siendo suyos aunque openvpn escriba como root
+  printf '%s\n' "$profile" > "$VPN_CACHE_DIR/last"
+
+  echo "Conectando a ${profile##*/}…"
+  # openvpn queda en su propia sesión: si cancelan la espera (Ctrl+C, cerrar la terminal), lo cortamos nosotros.
+  trap 'echo >&2; connect_fail "Cancelado"' INT TERM HUP
+  run_root "$VPN_OPENVPN" --config "$profile" --cd "$(dirname -- "$profile")" \
+    --daemon vpn --writepid "$PIDFILE" --log "$LOGFILE" 9>&-   # que el daemon no herede el lock
+  rc=$?
+  ((rc == 0)) || connect_fail "openvpn no arrancó (código $rc)"
+
+  for ((i = 0; i < VPN_TIMEOUT * 2; i++)); do
+    # Ojo: "Options error" no es fatal (aparece con opciones empujadas desconocidas, p. ej. block-outside-dns).
+    grep -qE 'AUTH_FAILED|Exiting due to fatal error' "$LOGFILE" && connect_fail "openvpn reportó un error"
+    # openvpn borra su pidfile al salir: recordamos el PID la primera vez que aparece.
+    raw=$(cat "$PIDFILE" 2>/dev/null)
+    [[ -z $pid && $raw =~ ^[0-9]+$ ]] && pid=$raw
+    [[ -n $pid && ! -d /proc/$pid ]] && connect_fail "openvpn terminó"
+    if grep -q 'Initialization Sequence Completed' "$LOGFILE"; then
+      ip=$(tun_ip "$(tun_dev)")
+      [[ -n $ip ]] && break
+    fi
+    sleep 0.5
+  done
+  [[ -n $ip ]] || connect_fail "No conectó en $VPN_TIMEOUT s"
+  trap - INT TERM HUP
+
+  printf '%s\n' "$profile" > "$VPN_STATE_DIR/profile"
+  date +%s > "$VPN_STATE_DIR/started"
+  set_platform "$profile"
+  echo "Conectado: ${profile##*/} → $ip"
+  if grep -q 'Initialization Sequence Completed With Errors' "$LOGFILE"; then
+    echo "vpn: aviso: openvpn conectó con errores (p. ej. una ruta que no se pudo agregar); revisa: vpn log" >&2
+  fi
+}
+
+# Polybar: si el perfil vive en HTB/ o THM/, se lo dice a IpInfo (logo y color).
+set_platform() {
+  local plat
+  plat=$(basename -- "$(dirname -- "$1")"); plat=${plat,,}
+  [[ $plat == htb || $plat == thm ]] || return 0
+  mkdir -p "$(dirname -- "$VPN_PLATFORM_FILE")" && echo "$plat" > "$VPN_PLATFORM_FILE"
+  notify_ipinfo
+}
+
+cmd_status() {
+  local pid profile="" ip started t fpid
+  local -a foreign
+  pid=$(vpn_pid)
+  mapfile -t foreign < <(foreign_pids)
+  if [[ -n $pid ]]; then
+    [[ -s $VPN_STATE_DIR/profile ]] && profile=$(<"$VPN_STATE_DIR/profile")
+    ip=$(tun_ip "$(tun_dev)")
+    started=$(cat "$VPN_STATE_DIR/started" 2>/dev/null)
+    printf '● Conectado   %s (%s)\n' "${profile##*/}" "$(basename -- "$(dirname -- "${profile:-?/?}")")"
+    printf '  IP          %s\n' "${ip:-sin IP todavía}"
+    printf '  PID         %s\n' "$pid"
+    if [[ $started =~ ^[0-9]+$ ]]; then
+      t=$(( $(date +%s) - started ))
+      printf '  Tiempo      %02d:%02d:%02d\n' $((t / 3600)) $((t % 3600 / 60)) $((t % 60))
+    fi
+  elif ((${#foreign[@]})); then
+    ip=$(tun_ip)
+    echo "● Conectado   openvpn lanzado fuera de vpn"
+    printf '  IP          %s\n' "${ip:-sin IP todavía}"
+    for fpid in "${foreign[@]}"; do
+      printf '  PID %-7s %s\n' "$fpid" "$({ tr '\0' ' ' < "/proc/$fpid/cmdline"; } 2>/dev/null)"
+    done
+  else
+    echo "○ Desconectado"
+  fi
+  if [[ -n $pid ]] && ((${#foreign[@]})); then
+    echo "  además hay openvpn lanzado fuera de vpn (PID ${foreign[*]})"
+  fi
+  [[ -n $pid ]] || ((${#foreign[@]}))
+}
+
+cmd_log() {
+  [[ -s $LOGFILE ]] || die "Sin log todavía"
+  if [[ ${1:-} == -f ]]; then tail -n 50 -f "$LOGFILE"; else tail -n 50 "$LOGFILE"; fi
+}
+
+cmd_reconnect() {
+  local last
+  [[ -s $VPN_CACHE_DIR/last ]] || die "No hay un perfil anterior"
+  last=$(<"$VPN_CACHE_DIR/last")
+  [[ -f $last ]] || die "El perfil anterior ya no existe: $last"
+  connect "$last"
+}
+
+# Rutas absolutas de los .ovpn de la carpeta actual; si no hay, los de $VPN_ROOT.
+list_profiles() {
+  local -a found
+  shopt -s nullglob; found=("$PWD"/*.ovpn); shopt -u nullglob
+  if ((${#found[@]})); then
+    printf '%s\n' "${found[@]}"
+  elif [[ -d $VPN_ROOT ]]; then
+    find "$VPN_ROOT" -name '*.ovpn' \( -type f -o -type l \) | sort
+  fi
+}
+
+# Menú fzf sobre las rutas dadas; muestra "CARPETA/perfil.ovpn".
+pick_profile() {
+  local query=$1; shift
+  printf '%s\n' "$@" | fzf --query "$query" --delimiter / --with-nth -2.. \
+    --height 40% --reverse --prompt 'VPN> ' \
+    --preview 'grep -E "^(remote|proto|dev) " {}' --preview-window right,45% \
+    || die "Cancelado"
+}
+
+# resolve_profile [archivo|texto] -> imprime la ruta absoluta del perfil elegido.
+resolve_profile() {
+  local arg=${1:-} p name shown
+  local -a all matches=()
+  if [[ -n $arg && -f $arg ]]; then realpath -- "$arg"; return; fi
+
+  mapfile -t all < <(list_profiles)
+  ((${#all[@]})) || die "No hay .ovpn aquí ni en $VPN_ROOT"
+
+  if [[ -z $arg ]]; then
+    if ((${#all[@]} == 1)); then echo "${all[0]}"; else pick_profile "" "${all[@]}"; fi
+    return
+  fi
+
+  for p in "${all[@]}"; do
+    name=${p##*/}; name=${name%.ovpn}; name=${name,,}
+    [[ $name == "${arg,,}" ]] && { echo "$p"; return; }
+    # Se busca en lo que muestra el menú (CARPETA/perfil.ovpn), así `vpn thm` funciona.
+    shown=${p%/*}; shown=${shown##*/}/${p##*/}; shown=${shown,,}
+    [[ $shown == *"${arg,,}"* ]] && matches+=("$p")
+  done
+  case ${#matches[@]} in
+    0) die "Ningún perfil coincide con '$arg'" ;;
+    1) echo "${matches[0]}" ;;
+    *) pick_profile "$arg" "${matches[@]}" ;;
+  esac
+}
+
+cmd_help() {
+  cat <<'EOF'
+Uso:
+  vpn             menú con los .ovpn de la carpeta actual (o de ~/VPNs) y conecta
+  vpn <texto>     menú prefiltrado; si hay una sola coincidencia, conecta directo
+  vpn <archivo>   conecta a ese .ovpn
+  vpn r           reconecta el último perfil
+  vpn off         corta la VPN
+  vpn status      perfil, IP, PID y tiempo conectado
+  vpn log [-f]    log de openvpn (-f para seguirlo)
+EOF
+}
+
+main() {
+  case ${1:-} in
+    help|-h|--help) cmd_help ;;
+    off) stop_vpn || exit 1 ;;
+    status) cmd_status ;;
+    log) cmd_log "${2:-}" ;;
+    r) cmd_reconnect ;;
+    *) local p; p=$(resolve_profile "${1:-}") || exit 1; connect "$p" ;;
+  esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

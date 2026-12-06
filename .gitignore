@@ -1,0 +1,9 @@
+# Perfiles VPN: llevan llaves privadas, nunca al repo
+*.ovpn
+*.conf
+*.key
+*.crt
+*.pem
+
+# Restos de tests
+ovpnctl-test.*
