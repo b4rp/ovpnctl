@@ -54,7 +54,7 @@ Requisitos: `bash` 5, `openvpn`, `fzf`, `sudo`, `iproute2` (`ip`), `procps` (`pg
 # Arch
 sudo pacman -S --needed openvpn fzf
 
-git clone https://github.com/<tu-usuario>/ovpnctl.git
+git clone https://github.com/b4rp/ovpnctl.git
 cd ovpnctl
 ln -s "$PWD/vpn" ~/.local/bin/vpn   # o: install -Dm755 vpn ~/.local/bin/vpn
 ```
