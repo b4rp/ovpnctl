@@ -1,11 +1,11 @@
 # ovpnctl
 
-Conéctate a tus perfiles `.ovpn` con un menú `fzf`, openvpn en segundo plano y
-un solo túnel a la vez. Pensado para labs como HackTheBox, TryHackMe o Hack
-Smarter, pero sirve con cualquier `.ovpn`.
+Connect to your `.ovpn` profiles through an `fzf` menu, with openvpn running in
+the background and only one tunnel at a time. Built for labs like HackTheBox,
+TryHackMe or Hack Smarter, but it works with any `.ovpn` file.
 
 ```
-$ vpn add                      # importa los .ovpn de ~/Downloads a ~/VPNs/<plataforma>/
+$ vpn add                      # imports the .ovpn files in ~/Downloads into ~/VPNs/<platform>/
 + HTB/machines_us-4.ovpn
 + HTB/machines_us-2-tcp.ovpn
 
@@ -25,56 +25,58 @@ $ vpn off
 Desconectado (machines_us-4.ovpn)
 ```
 
-## Por qué
+> The tool's own messages are in Spanish.
 
-`sudo openvpn archivo.ovpn` te deja una terminal ocupada y no te dice si el
-túnel sigue arriba. `vpn` lo lanza en segundo plano, espera a que la interfaz
-tenga IP y te dice qué falló si algo sale mal (credenciales, certificado
-revocado, UDP bloqueado…). Además corta cualquier VPN anterior, para que nunca
-queden dos túneles abiertos.
+## Why
 
-## Uso
+`sudo openvpn profile.ovpn` ties up a terminal and doesn't tell you whether the
+tunnel is still up. `vpn` starts it in the background, waits until the
+interface has an IP, and tells you what went wrong when something fails (bad
+credentials, revoked certificate, blocked UDP…). It also stops any previous
+VPN, so you never end up with two tunnels open.
 
-| Comando | Qué hace |
+## Usage
+
+| Command | What it does |
 |---|---|
-| `vpn` | Menú `fzf` con tus perfiles de `~/VPNs` (con servidor, protocolo y fechas del certificado) y conecta. |
-| `vpn <texto>` | Menú prefiltrado por nombre o carpeta. Si hay una sola coincidencia (p. ej. `vpn thm`), conecta directo. |
-| `vpn .` | Usa los `.ovpn` de la carpeta actual en vez de la biblioteca. |
-| `vpn <archivo>` | Conecta a ese `.ovpn`. |
-| `vpn r` | Reconecta el último perfil usado. |
-| `vpn off` | Corta la VPN. |
-| `vpn status` | Perfil, IP, PID y tiempo conectado. Sale con código 0 si hay un túnel arriba. |
-| `vpn ip` | Solo la IP del túnel, para usarla en comandos: `LHOST=$(vpn ip)`. |
-| `vpn log [-f]` | Log de openvpn (`-f` para seguirlo). |
-| `vpn add [archivos…] [CARPETA]` | Importa perfiles a la biblioteca (ver abajo). Sin archivos, importa los de `~/Downloads`. |
-| `vpn deps [-y]` | Revisa las dependencias e instala las que falten. |
+| `vpn` | `fzf` menu with your profiles in `~/VPNs` (showing server, protocol and certificate dates), then connects. |
+| `vpn <text>` | Menu pre-filtered by name or folder. If there is only one match (e.g. `vpn thm`), it connects right away. |
+| `vpn .` | Uses the `.ovpn` files in the current directory instead of the library. |
+| `vpn <file>` | Connects to that `.ovpn`. |
+| `vpn r` | Reconnects to the last profile used. |
+| `vpn off` | Stops the VPN. |
+| `vpn status` | Profile, IP, PID and connection time. Exits with 0 if a tunnel is up. |
+| `vpn ip` | Just the tunnel IP, for use in commands: `LHOST=$(vpn ip)`. |
+| `vpn log [-f]` | openvpn log (`-f` to follow it). |
+| `vpn add [files…] [FOLDER]` | Imports profiles into the library (see below). With no files, imports the ones in `~/Downloads`. |
+| `vpn deps [-y]` | Checks the dependencies and installs the missing ones. |
 
-### La biblioteca: `~/VPNs`
+### The library: `~/VPNs`
 
-Tus perfiles viven en `~/VPNs/<PLATAFORMA>/`, por ejemplo `~/VPNs/HTB/`,
-`~/VPNs/THM/`. `vpn` solo mira ahí, así que un `.ovpn` cualquiera en la carpeta
-donde estés (por ejemplo en el `loot/` de una máquina) nunca se mezcla con los tuyos.
+Your profiles live in `~/VPNs/<PLATFORM>/`, for example `~/VPNs/HTB/` and
+`~/VPNs/THM/`. `vpn` only looks there, so a random `.ovpn` in whatever directory
+you are in (say, a box's `loot/` folder) never gets mixed up with yours.
 
-`vpn add` los ordena por ti:
+`vpn add` keeps it organized for you:
 
-- **Carpeta:** la aprende de tu biblioteca: si ya tienes perfiles de ese servidor en `HSM/`, los nuevos van a `HSM/`. Si no, reconoce `hackthebox` → `HTB` y `tryhackme` → `THM`. Si tampoco, te pide la carpeta: `vpn add perfil.ovpn LAB`.
-- **Nombre:** le quita el ` (1)` que agrega el navegador, y si el perfil es TCP le agrega `-tcp` (`machines_us-2(1).ovpn` → `machines_us-2-tcp.ovpn`).
-- **Duplicados:** si ya tenías el mismo archivo, borra la copia. Si tenías uno distinto con ese nombre (lo regeneraste en la web), se queda el más nuevo según la fecha de emisión del certificado.
-- Mueve los perfiles con permisos `600`. Si renombra el perfil que estabas usando, `vpn r` sigue funcionando.
+- **Folder:** learned from your library. If you already have profiles for that server in `HSM/`, new ones go to `HSM/`. Otherwise it recognizes `hackthebox` → `HTB` and `tryhackme` → `THM`. If neither applies, it asks you for the folder: `vpn add profile.ovpn LAB`.
+- **Name:** strips the ` (1)` your browser adds, and appends `-tcp` to TCP profiles (`machines_us-2(1).ovpn` → `machines_us-2-tcp.ovpn`).
+- **Duplicates:** if you already had the exact same file, it deletes the copy. If you had a different one with the same name (you regenerated it on the website), the newest one wins, based on the certificate's issue date.
+- Profiles are moved with `600` permissions. If it renames the profile you were using, `vpn r` keeps working.
 
-### Cuando algo falla
+### When something fails
 
-- **Certificado vencido o todavía no válido:** no intenta conectar y te dice por qué.
-- **`AUTH_FAILED`:** usuario o contraseña rechazados.
-- **Certificado rechazado por el servidor:** el perfil fue revocado o regenerado; descarga uno nuevo e impórtalo con `vpn add`.
-- **El servidor no responde:** si tienes la variante TCP del mismo servidor, te la sugiere (`vpn machines_us-2-tcp`), por si la red bloquea UDP.
-- **Ctrl+C** mientras espera la conexión cancela y no deja openvpn corriendo.
+- **Certificate expired or not valid yet:** it doesn't try to connect, and tells you why.
+- **`AUTH_FAILED`:** username or password rejected.
+- **Certificate rejected by the server:** the profile was revoked or regenerated; download a new one and import it with `vpn add`.
+- **Server not responding:** if you have the TCP variant of the same server, it suggests it (`vpn machines_us-2-tcp`), in case the network blocks UDP.
+- **Ctrl+C** while waiting for the connection cancels it and doesn't leave openvpn running.
 
-Al conectar, corta el openvpn anterior, incluso uno que hayas lanzado a mano con
-`sudo openvpn`. No toca openvpn dentro de contenedores (Docker, Podman, LXC,
-k8s) ni servicios de systemd.
+When connecting, it stops the previous openvpn, even one you started by hand
+with `sudo openvpn`. It never touches openvpn running inside containers (Docker,
+Podman, LXC, k8s) or as a systemd service.
 
-## Instalación
+## Installation
 
 ```bash
 git clone https://github.com/b4rp/ovpnctl.git
@@ -82,59 +84,59 @@ cd ovpnctl
 ./install.sh
 ```
 
-`install.sh` revisa las dependencias y te ofrece instalar las que falten (con
-pacman, apt, dnf, zypper o apk). Después enlaza `vpn` en `~/.local/bin` y crea
-`~/VPNs`. Con `-y` instala sin preguntar.
+`install.sh` checks the dependencies and offers to install any that are missing
+(with pacman, apt, dnf, zypper or apk). Then it links `vpn` into `~/.local/bin`
+and creates `~/VPNs`. Use `-y` to install without asking.
 
-Dependencias: `bash` 5, `openvpn`, `fzf`, `sudo`, `iproute2` (`ip`), `procps`
-(`pgrep`), `util-linux` (`flock`). Opcionales: `openssl` (fechas de los
-certificados) y `xclip` o `wl-clipboard` (copiar la IP).
+Dependencies: `bash` 5, `openvpn`, `fzf`, `sudo`, `iproute2` (`ip`), `procps`
+(`pgrep`), `util-linux` (`flock`). Optional: `openssl` (certificate dates) and
+`xclip` or `wl-clipboard` (copying the IP).
 
-Después descarga tus `.ovpn` y ejecuta `vpn add`.
+Then download your `.ovpn` files and run `vpn add`.
 
-## Integración con polybar (opcional)
+## Polybar integration (optional)
 
-Si el perfil está en una carpeta `HTB/` o `THM/`, `vpn` escribe `htb` o `thm` en
-`~/.cache/vpn_platform` y manda `USR1` al proceso cuyo PID está en
-`$XDG_RUNTIME_DIR/ipinfo-vpn.pid`, solo si ese proceso es un script llamado
-`IpInfo`. Así un módulo de polybar puede cambiar el logo y el color al instante.
-Si no usas nada de esto, no pasa nada.
+If the profile is in an `HTB/` or `THM/` folder, `vpn` writes `htb` or `thm` to
+`~/.cache/vpn_platform` and sends `USR1` to the process whose PID is in
+`$XDG_RUNTIME_DIR/ipinfo-vpn.pid`, but only if that process is a script named
+`IpInfo`. That way a polybar module can switch its logo and color instantly.
+If you don't use any of this, nothing happens.
 
-## Configuración
+## Configuration
 
-Todo se puede cambiar con variables de entorno:
+Everything can be changed with environment variables:
 
-| Variable | Por defecto | Uso |
+| Variable | Default | Purpose |
 |---|---|---|
-| `VPN_ROOT` | `~/VPNs` | La biblioteca de perfiles. |
-| `VPN_DOWNLOADS` | `~/Downloads` | De dónde importa `vpn add` sin argumentos. |
-| `VPN_TIMEOUT` | `20` | Segundos de espera al conectar. |
-| `VPN_CLIPBOARD` | `1` | `0` para no copiar la IP al portapapeles al conectar. |
-| `VPN_SUDO` | `sudo` (vacío si eres root) | Prefijo para los comandos con privilegios. |
-| `VPN_OPENVPN` | `openvpn` | Binario de openvpn. |
-| `VPN_PM` | autodetectado | Gestor de paquetes para `vpn deps` (`pacman`, `apt-get`, `dnf`, `zypper`, `apk`). |
-| `VPN_STATE_DIR` | `$XDG_RUNTIME_DIR/vpn` | PID, log y estado de la conexión actual. |
-| `VPN_CACHE_DIR` | `~/.cache/vpn` | Último perfil usado (para `vpn r`). |
-| `VPN_PLATFORM_FILE` | `~/.cache/vpn_platform` | Archivo de plataforma para la polybar. |
-| `VPN_IPINFO_PIDFILE` | `$XDG_RUNTIME_DIR/ipinfo-vpn.pid` | PID al que avisar con `USR1`. |
-| `VPN_CGROUP_SKIP` | `docker\|containerd\|libpod\|lxc\|kubepods\|machine\.slice\|system\.slice` | openvpn en estos cgroups no se cortan. |
+| `VPN_ROOT` | `~/VPNs` | The profile library. |
+| `VPN_DOWNLOADS` | `~/Downloads` | Where `vpn add` imports from when given no files. |
+| `VPN_TIMEOUT` | `20` | Seconds to wait when connecting. |
+| `VPN_CLIPBOARD` | `1` | `0` to stop copying the IP to the clipboard on connect. |
+| `VPN_SUDO` | `sudo` (empty if you are root) | Prefix for privileged commands. |
+| `VPN_OPENVPN` | `openvpn` | openvpn binary. |
+| `VPN_PM` | auto-detected | Package manager for `vpn deps` (`pacman`, `apt-get`, `dnf`, `zypper`, `apk`). |
+| `VPN_STATE_DIR` | `$XDG_RUNTIME_DIR/vpn` | PID, log and state of the current connection. |
+| `VPN_CACHE_DIR` | `~/.cache/vpn` | Last profile used (for `vpn r`). |
+| `VPN_PLATFORM_FILE` | `~/.cache/vpn_platform` | Platform file for polybar. |
+| `VPN_IPINFO_PIDFILE` | `$XDG_RUNTIME_DIR/ipinfo-vpn.pid` | PID to notify with `USR1`. |
+| `VPN_CGROUP_SKIP` | `docker\|containerd\|libpod\|lxc\|kubepods\|machine\.slice\|system\.slice` | openvpn processes in these cgroups are never stopped. |
 
 ## Tests
 
 ```bash
-bash tests/test_vpn.sh              # todos
-bash tests/test_vpn.sh test_off     # uno
+bash tests/test_vpn.sh              # all
+bash tests/test_vpn.sh test_off     # just one
 ```
 
-Usan dobles de `openvpn`, `ip`, `fzf`, `xclip`, `sudo` y los gestores de
-paquetes (en `tests/fakebin/`). No necesitan root ni red, y nunca tocan un
-openvpn real.
+They use test doubles for `openvpn`, `ip`, `fzf`, `xclip`, `sudo` and the
+package managers (in `tests/fakebin/`). They need neither root nor network
+access, and never touch a real openvpn.
 
-## Seguridad
+## Security
 
-- No subas tus `.ovpn` a ningún repo: llevan tu llave privada. El `.gitignore` de este repo los bloquea.
-- No recomiendo una regla `NOPASSWD` de sudo para `openvpn`: un `.ovpn` puede ejecutar scripts como root.
+- Never commit your `.ovpn` files to any repo: they contain your private key. This repo's `.gitignore` blocks them.
+- I don't recommend a `NOPASSWD` sudo rule for `openvpn`: an `.ovpn` file can run scripts as root.
 
-## Licencia
+## License
 
 [MIT](LICENSE)
