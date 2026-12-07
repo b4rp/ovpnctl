@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Doble de xclip: guarda lo copiado en $FAKE_CLIP_FILE y, como el real, queda vivo en segundo plano.
+cat > "$FAKE_CLIP_FILE"
+( sleep 3 ) >/dev/null 2>&1 &

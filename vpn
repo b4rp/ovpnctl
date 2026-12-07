@@ -1,26 +1,89 @@
 #!/usr/bin/env bash
-# vpn — conecta a un .ovpn de la carpeta actual (o de ~/VPNs) en segundo plano.
+# vpn — conecta a tus perfiles .ovpn de ~/VPNs en segundo plano, con un solo túnel a la vez.
 # Ver `vpn help`. Todo lo externo se puede cambiar con variables VPN_* (lo usan los tests).
 set -o nounset -o pipefail
 
 : "${VPN_SUDO=$( ((EUID == 0)) || echo sudo)}"   # vacío = ejecutar sin sudo
 : "${VPN_OPENVPN:=openvpn}"
 : "${VPN_ROOT:=$HOME/VPNs}"
+: "${VPN_DOWNLOADS:=${XDG_DOWNLOAD_DIR:-$HOME/Downloads}}"
 : "${VPN_STATE_DIR:=${XDG_RUNTIME_DIR:-/tmp}/vpn}"
 : "${VPN_CACHE_DIR:=${XDG_CACHE_HOME:-$HOME/.cache}/vpn}"
 : "${VPN_PLATFORM_FILE:=$HOME/.cache/vpn_platform}"
 : "${VPN_IPINFO_PIDFILE:=${XDG_RUNTIME_DIR:-/tmp}/ipinfo-vpn.pid}"
 : "${VPN_TIMEOUT:=20}"
+: "${VPN_CLIPBOARD:=1}"   # 1 = copiar la IP al portapapeles al conectar
 # openvpn de contenedores o servicios del sistema: no son "tuyos", no se tocan.
 : "${VPN_CGROUP_SKIP:=docker|containerd|libpod|lxc|kubepods|machine\.slice|system\.slice}"
 
 PROC_NAME=$(basename -- "$VPN_OPENVPN"); PROC_NAME=${PROC_NAME:0:15}   # como en /proc/PID/comm
 PIDFILE=$VPN_STATE_DIR/openvpn.pid
 LOGFILE=$VPN_STATE_DIR/openvpn.log
+SELF=$(realpath -- "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")
+CUR_PROFILE=""
 
 die() { echo "vpn: $*" >&2; exit 1; }
 
+need() { local c; for c; do command -v "$c" >/dev/null 2>&1 || die "falta $c. Instálalo con: vpn deps"; done; }
+
 run_root() { if [[ -n $VPN_SUDO ]]; then $VPN_SUDO "$@"; else "$@"; fi; }
+
+# ---------------------------------------------------------------- perfiles
+
+profile_host() { awk '$1 == "remote" {print $2; exit}' "$1" 2>/dev/null; }
+
+# Dominio del servidor (hackthebox.eu, tryhackme.com…), para saber de qué plataforma es.
+profile_domain() {
+  local h; h=$(profile_host "$1"); h=${h,,}
+  [[ -n $h ]] || return 0
+  if [[ $h =~ ^[0-9.]+$ ]]; then echo "$h"; else awk -F. 'NF >= 2 {print $(NF-1) "." $NF; next} {print}' <<<"$h"; fi
+}
+
+is_tcp() { awk '$1 == "proto" && $2 ~ /^tcp/ {f = 1} $1 == "remote" && $4 ~ /^tcp/ {f = 1} END {exit !f}' "$1" 2>/dev/null; }
+
+# "inicio fin" (epoch) del certificado incrustado en el perfil, o nada si no hay o falta openssl.
+cert_dates() {
+  local pem s e
+  command -v openssl >/dev/null 2>&1 || return 0
+  pem=$(sed -n '/<cert>/,/<\/cert>/p' "$1" 2>/dev/null | sed '1d;$d')
+  [[ -n $pem ]] || return 0
+  s=$(openssl x509 -noout -startdate <<<"$pem" 2>/dev/null) || return 0
+  e=$(openssl x509 -noout -enddate <<<"$pem" 2>/dev/null) || return 0
+  s=$(date -d "${s#*=}" +%s 2>/dev/null) && e=$(date -d "${e#*=}" +%s 2>/dev/null) || return 0
+  echo "$s $e"
+}
+
+# No conecta con un certificado vencido o todavía no válido: openvpn solo daría un timeout.
+check_cert() {
+  local d s e now
+  d=$(cert_dates "$1"); [[ -n $d ]] || return 0
+  read -r s e <<<"$d"; now=$(date +%s)
+  ((now > e)) && die "El certificado de ${1##*/} venció el $(date -u -d "@$e" +%F). Descarga un perfil nuevo e impórtalo con: vpn add"
+  ((now < s)) && die "El certificado de ${1##*/} todavía no es válido (desde $(date -u -d "@$s" +%F)). ¿Está bien la fecha del sistema?"
+  return 0
+}
+
+# ¿El perfil $1 es más viejo que $2? Por fecha de emisión del certificado; si no hay, por fecha del archivo.
+is_older() {
+  local a b
+  a=$(cert_dates "$1"); b=$(cert_dates "$2")
+  if [[ -n $a && -n $b ]]; then ((${a% *} < ${b% *})); else [[ $1 -ot $2 ]]; fi
+}
+
+# Perfil TCP al mismo servidor en la misma carpeta (respaldo si UDP está bloqueado).
+tcp_sibling() {
+  local p=$1 host f n
+  is_tcp "$p" && return 0
+  host=$(profile_host "$p"); [[ -n $host ]] || return 0
+  for f in "${p%/*}"/*.ovpn; do
+    [[ -f $f && $f != "$p" ]] || continue
+    if is_tcp "$f" && [[ $(profile_host "$f") == "$host" ]]; then
+      n=${f##*/}; printf '%q\n' "${n%.ovpn}"; return 0
+    fi
+  done
+}
+
+# ---------------------------------------------------------------- túnel e IP
 
 # Interfaz que abrió nuestro openvpn, según su log ("TUN/TAP device tun0 opened" / "DCO device …").
 tun_dev() {
@@ -37,6 +100,17 @@ tun_ip() {
   fi
 }
 
+copy_clipboard() {
+  [[ $VPN_CLIPBOARD == 1 ]] || return 1
+  if [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v wl-copy >/dev/null 2>&1; then
+    printf '%s' "$1" | wl-copy >/dev/null 2>&1
+  elif [[ -n ${DISPLAY:-} ]] && command -v xclip >/dev/null 2>&1; then
+    printf '%s' "$1" | xclip -selection clipboard >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
 # Avisa a IpInfo (polybar) para que se refresque ya. Solo si ese PID sigue siendo IpInfo:
 # un USR1 a otro proceso lo mataría.
 notify_ipinfo() {
@@ -48,6 +122,8 @@ notify_ipinfo() {
   fi
   return 0
 }
+
+# ---------------------------------------------------------------- procesos
 
 # PID de nuestro openvpn, solo si sigue vivo y de verdad es openvpn; si no, limpia el pidfile.
 vpn_pid() {
@@ -110,18 +186,40 @@ stop_vpn() {
   return 0
 }
 
+# ---------------------------------------------------------------- conectar
+
+# Pista según lo que dejó openvpn en el log.
+fail_hints() {
+  local reason=$1 sib=""
+  if grep -qs AUTH_FAILED "$LOGFILE"; then
+    echo "Pista: el servidor rechazó el usuario o contraseña (auth-user-pass del perfil)."
+  elif grep -qsE 'VERIFY ERROR|certificate verify failed|certificate revoked' "$LOGFILE"; then
+    echo "Pista: el servidor rechazó tu certificado: el perfil fue revocado o regenerado. Descarga uno nuevo e impórtalo con: vpn add"
+  elif [[ $reason == "No conectó"* ]] || grep -qsE 'TLS key negotiation failed|TLS handshake failed' "$LOGFILE"; then
+    echo "Pista: el servidor no responde."
+    [[ -n $CUR_PROFILE ]] && sib=$(tcp_sibling "$CUR_PROFILE")
+    [[ -n $sib ]] && echo "  ¿UDP bloqueado en esta red? Prueba la variante TCP: vpn $sib"
+    echo "  Si regeneraste el perfil en la web, este ya no sirve: descarga el nuevo e impórtalo con: vpn add"
+  fi
+}
+
 connect_fail() {
   stop_vpn quiet
   {
     echo "vpn: $1"
     if [[ -s $LOGFILE ]]; then echo "--- últimas líneas de $LOGFILE:"; tail -n 15 "$LOGFILE"; fi
+    fail_hints "$1"
   } >&2
   exit 1
 }
 
 # connect PERFIL — lanza openvpn en segundo plano y espera a que el túnel tenga IP.
 connect() {
-  local profile=$1 raw ip="" i rc pid=""
+  local profile=$1 raw ip="" i rc pid="" copied=""
+  CUR_PROFILE=$profile
+  need "$VPN_OPENVPN" ip pgrep flock
+  [[ -n $VPN_SUDO ]] && need "${VPN_SUDO%% *}"
+  check_cert "$profile"
   mkdir -p "$VPN_STATE_DIR" "$VPN_CACHE_DIR" && chmod 700 "$VPN_STATE_DIR" || die "No pude crear $VPN_STATE_DIR"
   # Un solo `vpn` conectando a la vez (si no, dos llamadas seguidas dejarían dos túneles).
   exec 9>"$VPN_STATE_DIR/lock"
@@ -161,7 +259,9 @@ connect() {
   printf '%s\n' "$profile" > "$VPN_STATE_DIR/profile"
   date +%s > "$VPN_STATE_DIR/started"
   set_platform "$profile"
-  echo "Conectado: ${profile##*/} → $ip"
+  exec 9>&-   # suelta el lock: lo que se lance desde aquí (xclip queda vivo) no debe heredarlo
+  copy_clipboard "$ip" && copied=" (IP copiada)"
+  echo "Conectado: ${profile##*/} → $ip$copied"
   if grep -q 'Initialization Sequence Completed With Errors' "$LOGFILE"; then
     echo "vpn: aviso: openvpn conectó con errores (p. ej. una ruta que no se pudo agregar); revisa: vpn log" >&2
   fi
@@ -175,6 +275,8 @@ set_platform() {
   mkdir -p "$(dirname -- "$VPN_PLATFORM_FILE")" && echo "$plat" > "$VPN_PLATFORM_FILE"
   notify_ipinfo
 }
+
+# ---------------------------------------------------------------- status, ip, log, r
 
 cmd_status() {
   local pid profile="" ip started t fpid
@@ -208,6 +310,14 @@ cmd_status() {
   [[ -n $pid ]] || ((${#foreign[@]}))
 }
 
+# Solo la IP, para usarla en comandos: LHOST=$(vpn ip)
+cmd_ip() {
+  local ip
+  if [[ -n $(vpn_pid) ]]; then ip=$(tun_ip "$(tun_dev)"); else ip=$(tun_ip); fi
+  [[ -n $ip ]] || die "Sin VPN"
+  echo "$ip"
+}
+
 cmd_log() {
   [[ -s $LOGFILE ]] || die "Sin log todavía"
   if [[ ${1:-} == -f ]]; then tail -n 50 -f "$LOGFILE"; else tail -n 50 "$LOGFILE"; fi
@@ -221,34 +331,45 @@ cmd_reconnect() {
   connect "$last"
 }
 
-# Rutas absolutas de los .ovpn de la carpeta actual; si no hay, los de $VPN_ROOT.
+# ---------------------------------------------------------------- elegir perfil
+
+# Rutas absolutas de los .ovpn de la biblioteca ($VPN_ROOT).
 list_profiles() {
+  [[ -d $VPN_ROOT ]] || return 0
+  find -L "$VPN_ROOT" -name '*.ovpn' -type f 2>/dev/null | sort
+}
+
+list_cwd_profiles() {
   local -a found
   shopt -s nullglob; found=("$PWD"/*.ovpn); shopt -u nullglob
-  if ((${#found[@]})); then
-    printf '%s\n' "${found[@]}"
-  elif [[ -d $VPN_ROOT ]]; then
-    find "$VPN_ROOT" -name '*.ovpn' \( -type f -o -type l \) | sort
-  fi
+  ((${#found[@]})) && printf '%s\n' "${found[@]}"
+  return 0
 }
 
 # Menú fzf sobre las rutas dadas; muestra "CARPETA/perfil.ovpn".
 pick_profile() {
   local query=$1; shift
+  need fzf
   printf '%s\n' "$@" | fzf --query "$query" --delimiter / --with-nth -2.. \
     --height 40% --reverse --prompt 'VPN> ' \
-    --preview 'grep -E "^(remote|proto|dev) " {}' --preview-window right,45% \
+    --preview "$(printf '%q' "$SELF") _preview {}" --preview-window right,45% \
     || die "Cancelado"
 }
 
-# resolve_profile [archivo|texto] -> imprime la ruta absoluta del perfil elegido.
+# resolve_profile [.|archivo|texto] -> imprime la ruta absoluta del perfil elegido.
 resolve_profile() {
   local arg=${1:-} p name shown
   local -a all matches=()
+  if [[ $arg == . ]]; then
+    mapfile -t all < <(list_cwd_profiles)
+    ((${#all[@]})) || die "No hay .ovpn en esta carpeta"
+    if ((${#all[@]} == 1)); then echo "${all[0]}"; else pick_profile "" "${all[@]}"; fi
+    return
+  fi
   if [[ -n $arg && -f $arg ]]; then realpath -- "$arg"; return; fi
 
   mapfile -t all < <(list_profiles)
-  ((${#all[@]})) || die "No hay .ovpn aquí ni en $VPN_ROOT"
+  ((${#all[@]})) || die "No hay .ovpn en $VPN_ROOT. Impórtalos con: vpn add"
 
   if [[ -z $arg ]]; then
     if ((${#all[@]} == 1)); then echo "${all[0]}"; else pick_profile "" "${all[@]}"; fi
@@ -269,26 +390,209 @@ resolve_profile() {
   esac
 }
 
+# Vista previa del menú: servidor, protocolo y fechas del certificado.
+cmd_preview() {
+  local f=${1:-} host="" port="" proto="" d s e
+  [[ -f $f ]] || die "No existe: $f"
+  read -r _ host port proto _ < <(grep -m1 -E '^[[:space:]]*remote[[:space:]]' "$f") || true
+  [[ -n $proto ]] || proto=$(awk '$1 == "proto" {print $2; exit}' "$f")
+  printf 'Servidor   %s:%s\n' "${host:-?}" "${port:-1194}"
+  printf 'Protocolo  %s\n' "${proto:-udp}"
+  d=$(cert_dates "$f")
+  if [[ -n $d ]]; then
+    read -r s e <<<"$d"
+    printf 'Emitido    %s\nVence      %s\n' "$(date -u -d "@$s" +%F)" "$(date -u -d "@$e" +%F)"
+  fi
+}
+
+# ---------------------------------------------------------------- vpn add
+
+# Carpeta (relativa a $VPN_ROOT, "." = raíz) donde va el perfil: la que ya usas para ese
+# servidor; si no hay, HTB/THM por dominio; si no, nada.
+folder_for() {
+  local src dom f rel
+  src=$(realpath -- "$1")
+  dom=$(profile_domain "$src"); [[ -n $dom ]] || return 0
+  while IFS= read -r f; do
+    [[ $(realpath -- "$f") == "$src" ]] && continue
+    if [[ $(profile_domain "$f") == "$dom" ]]; then
+      rel=${f%/*}; rel=${rel#"$VPN_ROOT"}; rel=${rel#/}
+      echo "${rel:-.}"; return 0
+    fi
+  done < <(list_profiles)
+  case $dom in
+    hackthebox.eu|hackthebox.com) echo HTB ;;
+    tryhackme.com) echo THM ;;
+  esac
+}
+
+# Nombre limpio: sin el " (1)" del navegador y con -tcp si el perfil es TCP.
+clean_name() {
+  local n=${1##*/}
+  n=${n%.ovpn}
+  n=$(sed -E 's/ ?\([0-9]+\)$//' <<<"$n")
+  if is_tcp "$1" && [[ ${n,,} != *tcp* ]]; then n+=-tcp; fi
+  echo "$n.ovpn"
+}
+
+# Si `vpn r` o el perfil conectado apuntaban al archivo movido, ahora apuntan al nuevo.
+repoint_state() {
+  local f
+  for f in "$VPN_CACHE_DIR/last" "$VPN_STATE_DIR/profile"; do
+    [[ -s $f && $(<"$f") == "$1" ]] && printf '%s\n' "$2" > "$f"
+  done
+  return 0
+}
+
+cmd_add() {
+  local folder="" a src abs dir dest rel rc=0
+  local -a files=()
+  for a; do
+    if [[ -f $a ]]; then files+=("$a")
+    elif [[ -z $folder && $a != *.ovpn && $a != */* ]]; then folder=$a
+    else die "No existe: $a"
+    fi
+  done
+  if ((${#files[@]} == 0)); then
+    shopt -s nullglob; files=("$VPN_DOWNLOADS"/*.ovpn); shopt -u nullglob
+    ((${#files[@]})) || die "No hay .ovpn en $VPN_DOWNLOADS"
+  fi
+
+  for src in "${files[@]}"; do
+    if ! grep -qE '^[[:space:]]*remote[[:space:]]' "$src"; then
+      echo "vpn: ${src##*/} no parece un perfil de OpenVPN (no tiene 'remote'); lo salto" >&2
+      rc=1; continue
+    fi
+    dir=${folder:-$(folder_for "$src")}
+    if [[ -z $dir ]]; then
+      echo "vpn: no sé de qué plataforma es ${src##*/} (servidor $(profile_host "$src")). Indica la carpeta: vpn add $(printf '%q' "$src") CARPETA" >&2
+      rc=1; continue
+    fi
+    abs=$(realpath -- "$src")
+    dest=$VPN_ROOT/$dir/$(clean_name "$src"); dest=${dest//\/.\//\/}
+    rel=${dest#"$VPN_ROOT"/}
+    mkdir -p -- "${dest%/*}" || { rc=1; continue; }
+    if [[ -e $dest && $(realpath -- "$dest") == "$abs" ]]; then
+      echo "= $rel (ya está en su lugar)"
+    elif [[ -e $dest ]] && cmp -s -- "$src" "$dest"; then
+      rm -f -- "$src"
+      echo "= $rel (ya estaba; borré la copia)"
+    elif [[ -e $dest ]] && is_older "$src" "$dest"; then
+      echo "= $rel (el de la biblioteca es más nuevo; no lo reemplazo y dejo ${src##*/} donde estaba)"
+    else
+      local existed=0; [[ -e $dest ]] && existed=1
+      mv -f -- "$src" "$dest" && chmod 600 -- "$dest" || { rc=1; continue; }
+      repoint_state "$abs" "$dest"
+      if ((existed)); then echo "↻ $rel (actualizado: reemplacé el anterior)"; else echo "+ $rel"; fi
+    fi
+  done
+  return $rc
+}
+
+# ---------------------------------------------------------------- vpn deps
+
+# "comando rol obligatorio(1/0)" de cada dependencia.
+dep_list() {
+  echo "$VPN_OPENVPN openvpn 1"
+  echo "fzf fzf 1"
+  echo "ip ip 1"
+  echo "pgrep pgrep 1"
+  echo "flock flock 1"
+  [[ -n $VPN_SUDO ]] && echo "${VPN_SUDO%% *} sudo 1"
+  echo "openssl openssl 0"
+  echo "xclip xclip 0"
+}
+
+pkg_for() {   # pkg_for ROL GESTOR
+  case $1:$2 in
+    ip:dnf) echo iproute ;;
+    ip:*) echo iproute2 ;;
+    pgrep:pacman|pgrep:dnf) echo procps-ng ;;
+    pgrep:*) echo procps ;;
+    flock:*) echo util-linux ;;
+    *) echo "$1" ;;
+  esac
+}
+
+detect_pm() {
+  local pm
+  if [[ -n ${VPN_PM:-} ]]; then echo "$VPN_PM"; return; fi
+  for pm in pacman apt-get dnf zypper apk; do
+    command -v "$pm" >/dev/null 2>&1 && { echo "$pm"; return; }
+  done
+  echo none
+}
+
+cmd_deps() {
+  local yes=0 pm c role req ans
+  local -a missing=() pkgs=() cmd
+  [[ ${1:-} == -y ]] && yes=1
+  while read -r c role req; do
+    if command -v "$c" >/dev/null 2>&1; then
+      printf '  ✓ %s\n' "$role"
+    else
+      printf '  ✗ %s%s\n' "$role" "$( ((req)) || echo ' (opcional)')"
+      missing+=("$role")
+    fi
+  done < <(dep_list)
+  ((${#missing[@]})) || { echo "Todo instalado."; return 0; }
+
+  pm=$(detect_pm)
+  for role in "${missing[@]}"; do pkgs+=("$(pkg_for "$role" "$pm")"); done
+  case $pm in
+    pacman) cmd=(pacman -S --needed) ;;
+    apt-get) cmd=(apt-get install) ;;
+    dnf) cmd=(dnf install) ;;
+    zypper) cmd=(zypper install) ;;
+    apk) cmd=(apk add) ;;
+    *) die "No encontré un gestor de paquetes conocido; instala a mano: ${pkgs[*]}" ;;
+  esac
+  if ((yes)); then
+    case $pm in
+      pacman) cmd+=(--noconfirm) ;;
+      apt-get|dnf) cmd+=(-y) ;;
+      zypper) cmd=(zypper --non-interactive install) ;;
+    esac
+  fi
+  echo "Voy a ejecutar: ${VPN_SUDO:+$VPN_SUDO }${cmd[*]} ${pkgs[*]}"
+  if ((!yes)); then
+    read -rp "¿Sigo? [S/n] " ans </dev/tty || ans=n
+    [[ ${ans,,} == @(|s|si|sí|y|yes) ]] || die "Cancelado"
+  fi
+  run_root "${cmd[@]}" "${pkgs[@]}" || die "La instalación falló"
+}
+
+# ---------------------------------------------------------------- main
+
 cmd_help() {
   cat <<'EOF'
 Uso:
-  vpn             menú con los .ovpn de la carpeta actual (o de ~/VPNs) y conecta
-  vpn <texto>     menú prefiltrado; si hay una sola coincidencia, conecta directo
-  vpn <archivo>   conecta a ese .ovpn
-  vpn r           reconecta el último perfil
-  vpn off         corta la VPN
-  vpn status      perfil, IP, PID y tiempo conectado
-  vpn log [-f]    log de openvpn (-f para seguirlo)
+  vpn                  menú con tus perfiles de ~/VPNs y conecta
+  vpn <texto>          menú prefiltrado (por nombre o carpeta); si hay una sola coincidencia, conecta directo
+  vpn .                usa los .ovpn de la carpeta actual
+  vpn <archivo>        conecta a ese .ovpn
+  vpn r                reconecta el último perfil
+  vpn off              corta la VPN
+  vpn status           perfil, IP, PID y tiempo conectado
+  vpn ip               solo la IP del túnel (p. ej. LHOST=$(vpn ip))
+  vpn log [-f]         log de openvpn (-f para seguirlo)
+  vpn add [archivos…] [CARPETA]
+                       importa perfiles (por defecto, los .ovpn de ~/Downloads) a ~/VPNs/<plataforma>/
+  vpn deps [-y]        revisa e instala lo que falte (openvpn, fzf, …)
 EOF
 }
 
 main() {
   case ${1:-} in
     help|-h|--help) cmd_help ;;
-    off) stop_vpn || exit 1 ;;
-    status) cmd_status ;;
+    off) need pgrep; stop_vpn || exit 1 ;;
+    status) need ip pgrep; cmd_status ;;
+    ip) need ip pgrep; cmd_ip ;;
     log) cmd_log "${2:-}" ;;
     r) cmd_reconnect ;;
+    add) shift; cmd_add "$@" ;;
+    deps) cmd_deps "${2:-}" ;;
+    _preview) cmd_preview "${2:-}" ;;
     *) local p; p=$(resolve_profile "${1:-}") || exit 1; connect "$p" ;;
   esac
 }

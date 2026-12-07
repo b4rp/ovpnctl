@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Doble de pacman: anota la llamada en $FAKE_PM_LOG.
+echo "pacman $*" >> "$FAKE_PM_LOG"

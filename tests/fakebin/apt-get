@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Doble de apt-get: anota la llamada en $FAKE_PM_LOG.
+echo "apt-get $*" >> "$FAKE_PM_LOG"

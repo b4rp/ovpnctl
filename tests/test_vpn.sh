@@ -13,11 +13,12 @@ run_vpn()             { out=$("$VPN" "$@" 2>&1 </dev/null); rc=$?; }
 
 setup() {
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/ovpnctl-test.XXXXXX"); export TMP
-  export VPN_ROOT="$TMP/root" VPN_STATE_DIR="$TMP/state" VPN_CACHE_DIR="$TMP/cache"
+  export VPN_ROOT="$TMP/work" VPN_STATE_DIR="$TMP/state" VPN_CACHE_DIR="$TMP/cache"
   export VPN_PLATFORM_FILE="$TMP/platform" VPN_IPINFO_PIDFILE="$TMP/ipinfo.pid"
   export VPN_SUDO="" VPN_OPENVPN=fake-openvpn VPN_TIMEOUT=3
   export FAKE_FZF_LOG="$TMP/fzf.log" FAKE_TUN_FILE="$TMP/tun" FAKE_ARGS_FILE="$TMP/args"
-  export FAKE_SUDO_LOG="$TMP/sudo.log"
+  export FAKE_SUDO_LOG="$TMP/sudo.log" FAKE_CLIP_FILE="$TMP/clip" FAKE_PM_LOG="$TMP/pm.log"
+  export VPN_DOWNLOADS="$TMP/dl" VPN_CLIPBOARD=0; unset WAYLAND_DISPLAY VPN_PM
   unset FAKE_MODE FAKE_FZF_CANCEL FAKE_FZF_PICK FAKE_OTHER_TUN FAKE_SUDO_V_RC VPN_CGROUP_SKIP
   export PATH="$T/fakebin:$PATH"
   mkdir -p "$TMP/work" && cd "$TMP/work"
@@ -33,7 +34,7 @@ test_lists_cwd()        { touch a.ovpn b.ovpn; out=$(source "$VPN"; list_profile
                           assert_eq "$out" "$PWD/a.ovpn"$'\n'"$PWD/b.ovpn"; }
 test_fallback_root()    { mkdir -p "$VPN_ROOT"/HTB "$VPN_ROOT"/THM; touch "$VPN_ROOT"/HTB/x.ovpn "$VPN_ROOT"/THM/y.ovpn
                           out=$(source "$VPN"; list_profiles); assert_eq "$(grep -c . <<<"$out")" 2; }
-test_no_profiles()      { run_vpn; assert_exit 1; assert_contains "$out" "No hay .ovpn"; }
+test_no_profiles()      { run_vpn; assert_exit 1; assert_contains "$out" "No hay .ovpn en"; assert_contains "$out" "vpn add"; }
 test_exact_name_wins()  { touch machines_us-2.ovpn 'machines_us-2(1).ovpn'
                           out=$(source "$VPN"; resolve_profile machines_us-2)
                           assert_eq "$out" "$PWD/machines_us-2.ovpn"; assert_eq "$(cat "$FAKE_FZF_LOG" 2>/dev/null)" ""; }
@@ -129,6 +130,75 @@ test_off_notifies_ipinfo() { touch x.ovpn; fake_ipinfo; run_vpn x; run_vpn off; 
 test_skip_container()      { touch x.ovpn; FAKE_ARGS_FILE=/dev/null fake-openvpn --writepid "$TMP/f.pid" --log /dev/null; sleep 0.3
                              f=$(cat "$TMP/f.pid"); VPN_CGROUP_SKIP=. run_vpn x; assert_exit 0; [[ -d /proc/$f ]] || fail "mató el de contenedor"; }
 test_with_errors_warns()   { touch x.ovpn; FAKE_MODE=witherr run_vpn x; assert_exit 0; assert_contains "$out" "con errores"; }
+
+# ---------- Biblioteca única y vpn add ----------
+mkovpn() { mkdir -p "$(dirname "$1")"; printf 'client\ndev tun\nproto %s\nremote %s 1337\n' "$3" "$2" > "$1"; }   # mkovpn RUTA HOST PROTO
+
+test_ignores_cwd_outside_library() { export VPN_ROOT="$TMP/root"; mkovpn "$VPN_ROOT/HTB/a.ovpn" edge.hackthebox.eu udp; touch evil.ovpn
+                          out=$(source "$VPN"; list_profiles); assert_eq "$out" "$VPN_ROOT/HTB/a.ovpn"; }
+test_dot_uses_cwd()     { export VPN_ROOT="$TMP/root"; mkovpn "$VPN_ROOT/HTB/a.ovpn" edge.hackthebox.eu udp; touch evil.ovpn
+                          out=$(source "$VPN"; resolve_profile .); assert_eq "$out" "$PWD/evil.ovpn"; }
+test_dot_empty()        { run_vpn .; assert_exit 1; assert_contains "$out" "No hay .ovpn en esta carpeta"; }
+test_add_htb_builtin()  { export VPN_ROOT="$TMP/root"; mkovpn "$VPN_DOWNLOADS/machines_us-4.ovpn" edge-us-free-4.hackthebox.eu udp
+                          run_vpn add; assert_exit 0; [[ -f $VPN_ROOT/HTB/machines_us-4.ovpn ]] || fail "no quedó en HTB/"
+                          [[ ! -e $VPN_DOWNLOADS/machines_us-4.ovpn ]] || fail "no se movió"
+                          assert_eq "$(stat -c %a "$VPN_ROOT/HTB/machines_us-4.ovpn" 2>/dev/null)" 600; }
+test_add_learns_folder() { export VPN_ROOT="$TMP/root"; mkovpn "$VPN_ROOT/HSM/old.ovpn" vpn.coursestack.com udp
+                          mkovpn "$TMP/new.ovpn" vpn.coursestack.com udp; run_vpn add "$TMP/new.ovpn"; assert_exit 0
+                          [[ -f $VPN_ROOT/HSM/new.ovpn ]] || fail "no aprendió HSM"; }
+test_add_unknown_needs_folder() { export VPN_ROOT="$TMP/root"; mkovpn "$TMP/x.ovpn" vpn.example.org udp
+                          run_vpn add "$TMP/x.ovpn"; assert_exit 1; assert_contains "$out" "vpn add"; [[ -e $TMP/x.ovpn ]] || fail "lo movió igual"
+                          run_vpn add "$TMP/x.ovpn" LAB; assert_exit 0; [[ -f $VPN_ROOT/LAB/x.ovpn ]] || fail "no usó LAB"; }
+test_add_renames_dup_and_tcp() { export VPN_ROOT="$TMP/root"; mkovpn "$VPN_DOWNLOADS/machines_us-2(1).ovpn" edge-us-free-2.hackthebox.eu tcp
+                          mkovpn "$VPN_DOWNLOADS/lab (2).ovpn" edge-us-free-2.hackthebox.eu udp
+                          run_vpn add; assert_exit 0; [[ -f $VPN_ROOT/HTB/machines_us-2-tcp.ovpn ]] || fail "tcp"
+                          [[ -f $VPN_ROOT/HTB/lab.ovpn ]] || fail "(2)"; }
+test_add_identical_removes_copy() { export VPN_ROOT="$TMP/root"; mkovpn "$VPN_ROOT/HTB/a.ovpn" edge.hackthebox.eu udp; cp "$VPN_ROOT/HTB/a.ovpn" "$TMP/a.ovpn"
+                          run_vpn add "$TMP/a.ovpn"; assert_exit 0; assert_contains "$out" "ya estaba"; [[ ! -e $TMP/a.ovpn ]] || fail "copia quedó"; }
+test_add_replaces_changed() { export VPN_ROOT="$TMP/root"; mkovpn "$VPN_ROOT/HTB/a.ovpn" edge.hackthebox.eu udp; mkovpn "$TMP/a.ovpn" edge.hackthebox.eu udp
+                          echo "# nuevo" >> "$TMP/a.ovpn"; run_vpn add "$TMP/a.ovpn"; assert_exit 0; assert_contains "$out" "actualizado"
+                          grep -q nuevo "$VPN_ROOT/HTB/a.ovpn" || fail "no reemplazó"; }
+test_add_keeps_newer()  { export VPN_ROOT="$TMP/root"; mkcert "$TMP/lib.ovpn" 20250101000000Z 20990101000000Z; mkdir -p "$VPN_ROOT/HTB"; mv "$TMP/lib.ovpn" "$VPN_ROOT/HTB/a.ovpn"
+                          mkcert "$TMP/a.ovpn" 20240101000000Z 20990101000000Z; run_vpn add "$TMP/a.ovpn"; assert_exit 0; assert_contains "$out" "más nuevo"
+                          [[ -e $TMP/a.ovpn ]] || fail "borró la copia vieja sin avisar"; assert_contains "$(VPN_ROOT=$VPN_ROOT "$VPN" _preview "$VPN_ROOT/HTB/a.ovpn")" "2025-01-01"; }
+test_add_not_ovpn()     { export VPN_ROOT="$TMP/root"; echo hola > "$TMP/x.ovpn"; run_vpn add "$TMP/x.ovpn"; assert_exit 1; assert_contains "$out" "no parece"; }
+test_add_nothing()      { run_vpn add; assert_exit 1; assert_contains "$out" "No hay .ovpn en"; }
+test_add_missing_file() { mkovpn "$VPN_DOWNLOADS/a.ovpn" edge.hackthebox.eu udp; run_vpn add noexiste.ovpn; assert_exit 1; assert_contains "$out" "No existe"
+                          [[ -e $VPN_DOWNLOADS/a.ovpn ]] || fail "importó Downloads"; }
+test_add_tidy_updates_last() { export VPN_ROOT="$TMP/root"; mkovpn "$VPN_ROOT/HTB/m(1).ovpn" edge.hackthebox.eu tcp; run_vpn "$VPN_ROOT/HTB/m(1).ovpn"
+                          run_vpn add "$VPN_ROOT/HTB/m(1).ovpn"; assert_exit 0; run_vpn off; run_vpn r; assert_exit 0; assert_contains "$out" "m-tcp.ovpn"; }
+
+# ---------- vpn ip y diagnóstico ----------
+mkcert() { { printf 'client\nproto udp\nremote edge.hackthebox.eu 1337\n<cert>\n'   # mkcert RUTA DESDE HASTA (YYYYMMDDhhmmssZ)
+             openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout /dev/null -subj /CN=t -not_before "$2" -not_after "$3" 2>/dev/null
+             printf '</cert>\n'; } > "$1"; }
+test_ip_cmd()           { touch x.ovpn; run_vpn x; run_vpn ip; assert_exit 0; assert_eq "$out" "10.10.14.7"; }
+test_ip_none()          { run_vpn ip; assert_exit 1; assert_contains "$out" "Sin VPN"; }
+test_ip_copied()        { touch x.ovpn; VPN_CLIPBOARD=1 DISPLAY=:0 run_vpn x; assert_exit 0; assert_eq "$(cat "$FAKE_CLIP_FILE" 2>/dev/null)" "10.10.14.7"
+                          assert_contains "$out" "copiada"; }
+test_clipboard_releases_lock() { touch x.ovpn; VPN_CLIPBOARD=1 DISPLAY=:0 run_vpn x; VPN_CLIPBOARD=1 DISPLAY=:0 run_vpn r; assert_exit 0; }
+test_ip_not_copied_when_off() { touch x.ovpn; VPN_CLIPBOARD=0 DISPLAY=:0 run_vpn x; assert_exit 0; [[ ! -e $FAKE_CLIP_FILE ]] || fail "copió"; }
+test_cert_expired()     { mkcert x.ovpn 20200101000000Z 20210101000000Z; run_vpn x; assert_exit 1; assert_contains "$out" "venció"
+                          [[ ! -e $FAKE_ARGS_FILE ]] || fail "lanzó openvpn"; }
+test_cert_future()      { mkcert x.ovpn 20990101000000Z 21000101000000Z; run_vpn x; assert_exit 1; assert_contains "$out" "todavía no es válido"; }
+test_cert_valid_ok()    { mkcert x.ovpn 20200101000000Z 20990101000000Z; run_vpn x; assert_exit 0; }
+test_hint_tcp_sibling() { mkovpn x.ovpn edge-us-free-2.hackthebox.eu udp; mkovpn x-tcp.ovpn edge-us-free-2.hackthebox.eu tcp
+                          VPN_TIMEOUT=1 FAKE_MODE=hang run_vpn x; assert_exit 1; assert_contains "$out" "vpn x-tcp"; }
+test_hint_revoked()     { touch x.ovpn; VPN_TIMEOUT=1 FAKE_MODE=verifyfail run_vpn x; assert_exit 1; assert_contains "$out" "revocado"; }
+test_hint_auth()        { touch x.ovpn; FAKE_MODE=authfail run_vpn x; assert_exit 1; assert_contains "$out" "usuario o contraseña"; }
+test_preview()          { mkcert x.ovpn 20200101000000Z 20990101000000Z; run_vpn _preview "$PWD/x.ovpn"; assert_exit 0
+                          assert_contains "$out" "edge.hackthebox.eu"; assert_contains "$out" "udp"; assert_contains "$out" "Emitido"; }
+
+# ---------- Dependencias e instalación ----------
+test_need_missing()     { touch x.ovpn; VPN_OPENVPN=nocmd_xyz run_vpn x; assert_exit 1; assert_contains "$out" "falta nocmd_xyz"; assert_contains "$out" "vpn deps"; }
+test_deps_all_ok()      { VPN_PM=pacman run_vpn deps -y; assert_exit 0; assert_contains "$out" "Todo instalado"; [[ ! -e $FAKE_PM_LOG ]] || fail "instaló igual"; }
+test_deps_installs()    { VPN_OPENVPN=nocmd_xyz VPN_PM=pacman VPN_SUDO=sudo-count run_vpn deps -y; assert_exit 0
+                          assert_contains "$(cat "$FAKE_PM_LOG" 2>/dev/null)" "pacman -S --needed"; assert_contains "$(cat "$FAKE_PM_LOG" 2>/dev/null)" "openvpn"; }
+test_deps_apt()         { VPN_OPENVPN=nocmd_xyz VPN_PM=apt-get VPN_SUDO=sudo-count run_vpn deps -y; assert_exit 0
+                          assert_contains "$(cat "$FAKE_PM_LOG" 2>/dev/null)" "apt-get install"; }
+test_deps_no_pm()       { VPN_OPENVPN=nocmd_xyz VPN_PM=none run_vpn deps -y; assert_exit 1; assert_contains "$out" "openvpn"; assert_contains "$out" "a mano"; }
+test_install_links()    { OVPNCTL_BIN_DIR="$TMP/bin" HOME="$TMP/home" VPN_ROOT="" VPN_PM=pacman bash "$(dirname "$VPN")/install.sh" -y >"$TMP/inst.out" 2>&1; rc=$?
+                          out=$(cat "$TMP/inst.out"); assert_exit 0; [[ -L $TMP/bin/vpn ]] || fail "sin enlace"; [[ -d $TMP/home/VPNs ]] || fail "sin ~/VPNs"; }
 
 # ---------- runner ----------
 tests=("$@")
