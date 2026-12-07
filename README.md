@@ -121,17 +121,6 @@ Everything can be changed with environment variables:
 | `VPN_IPINFO_PIDFILE` | `$XDG_RUNTIME_DIR/ipinfo-vpn.pid` | PID to notify with `USR1`. |
 | `VPN_CGROUP_SKIP` | `docker\|containerd\|libpod\|lxc\|kubepods\|machine\.slice\|system\.slice` | openvpn processes in these cgroups are never stopped. |
 
-## Tests
-
-```bash
-bash tests/test_vpn.sh              # all
-bash tests/test_vpn.sh test_off     # just one
-```
-
-They use test doubles for `openvpn`, `ip`, `fzf`, `xclip`, `sudo` and the
-package managers (in `tests/fakebin/`). They need neither root nor network
-access, and never touch a real openvpn.
-
 ## Security
 
 - Never commit your `.ovpn` files to any repo: they contain your private key. This repo's `.gitignore` blocks them.

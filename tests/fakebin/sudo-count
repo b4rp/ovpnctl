@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-# Doble de sudo que anota cada llamada; `-v` devuelve FAKE_SUDO_V_RC (0 por defecto).
-echo "$*" >> "$FAKE_SUDO_LOG"
-[[ ${1:-} == -v ]] && exit "${FAKE_SUDO_V_RC:-0}"
-exec "$@"

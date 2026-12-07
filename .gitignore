@@ -5,5 +5,3 @@
 *.crt
 *.pem
 
-# Restos de tests
-ovpnctl-test.*

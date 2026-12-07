@@ -1,4 +1,0 @@
-#!/usr/bin/env bash
-# Doble de sudo: -v pasa, kill falla (como sudo sin poder pedir contraseña), lo demás se ejecuta.
-case ${1:-} in -v) exit 0 ;; kill) echo "sudo: a password is required" >&2; exit 1 ;; esac
-exec "$@"

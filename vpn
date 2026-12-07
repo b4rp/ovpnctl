@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # vpn — conecta a tus perfiles .ovpn de ~/VPNs en segundo plano, con un solo túnel a la vez.
-# Ver `vpn help`. Todo lo externo se puede cambiar con variables VPN_* (lo usan los tests).
+# Ver `vpn help`. Todo lo externo se puede cambiar con variables VPN_*.
 set -o nounset -o pipefail
 
 : "${VPN_SUDO=$( ((EUID == 0)) || echo sudo)}"   # vacío = ejecutar sin sudo

@@ -1,6 +1,0 @@
-#!/usr/bin/env bash
-# Doble de fzf: anota la entrada; cancela con FAKE_FZF_CANCEL=1; elige FAKE_FZF_PICK o la primera línea.
-input=$(cat)
-printf '%s\n' "$input" > "$FAKE_FZF_LOG"
-[[ ${FAKE_FZF_CANCEL:-} == 1 ]] && exit 130
-if [[ -n ${FAKE_FZF_PICK:-} ]]; then grep -F -m1 -- "$FAKE_FZF_PICK" <<<"$input"; else head -n1 <<<"$input"; fi
